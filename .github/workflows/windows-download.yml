@@ -1,0 +1,71 @@
+name: Refresh Windows download
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rootzero-windows-download
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: github.event_name == 'workflow_dispatch' || github.event.release.tag_name != 'windows'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Refresh the stable installer
+        shell: bash
+        env:
+          GH_REPO: ${{ github.repository }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          release=$(gh api --paginate --slurp "repos/$GH_REPO/releases?per_page=100" | jq -ce '
+            [ .[][] | select(.draft == false and (.tag_name | test("^v[0-9]+\\.[0-9]+\\.[0-9]+(-[A-Za-z0-9.-]+)?$"))) |
+              . as $release |
+              (.tag_name | ltrimstr("v")) as $version |
+              .assets[] | select(.state == "uploaded" and .name == ("RootZero-" + $version + "-win-x64-setup.exe")) |
+              {tag: $release.tag_name, published: $release.published_at, name, digest}
+            ] | max_by(.published)')
+          tag=$(jq -r '.tag' <<< "$release")
+          asset=$(jq -r '.name' <<< "$release")
+          digest=$(jq -er '.digest | select(test("^sha256:[a-f0-9]{64}$"))' <<< "$release")
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          rolling_endpoint="repos/$GH_REPO/releases/tags/windows"
+          if ! rolling=$(gh api "$rolling_endpoint" 2>"$work/lookup-error"); then
+            if ! grep -Fq 'HTTP 404' "$work/lookup-error"; then
+              cat "$work/lookup-error" >&2
+              exit 1
+            fi
+            gh release create windows --title 'RootZero for Windows x64' --notes 'Stable download link for the current RootZero Windows installer.' --prerelease --latest=false
+            rolling=$(gh api "$rolling_endpoint")
+          fi
+          current=$(jq -c '.assets[] | select(.name == "RootZero-Setup.exe")' <<< "$rolling")
+          current_id=$(jq -r '.id // empty' <<< "$current")
+          if [[ -z "$current" || "$(jq -r '.digest' <<< "$current")" != "$digest" ]]; then
+            staged="$work/RootZero-Setup.next.exe"
+            gh release download "$tag" --pattern "$asset" --output "$staged"
+            printf '%s  %s\n' "${digest#sha256:}" "$staged" | sha256sum --check
+            gh release upload windows "$staged" --clobber
+            staged_id=$(gh api "$rolling_endpoint" | jq -er --arg digest "$digest" '
+              .assets[] | select(.name == "RootZero-Setup.next.exe" and .state == "uploaded" and .digest == $digest) | .id')
+            if [[ -n "$current_id" ]]; then
+              gh api -X PATCH "repos/$GH_REPO/releases/assets/$current_id" -f "name=RootZero-Setup.previous-$current_id.exe" --silent
+            fi
+            if ! gh api -X PATCH "repos/$GH_REPO/releases/assets/$staged_id" -f name=RootZero-Setup.exe --silent; then
+              if [[ -n "$current_id" ]]; then
+                gh api -X PATCH "repos/$GH_REPO/releases/assets/$current_id" -f name=RootZero-Setup.exe --silent
+              fi
+              exit 1
+            fi
+            if [[ -n "$current_id" ]]; then
+              gh api -X DELETE "repos/$GH_REPO/releases/assets/$current_id" --silent
+            fi
+          fi
+          printf 'The stable download link currently serves [RootZero %s](https://github.com/%s/releases/tag/%s). The versioned release includes its SHA-256 checksum.\n' "${tag#v}" "$GH_REPO" "$tag" > "$work/notes.md"
+          gh release edit windows --notes-file "$work/notes.md"
